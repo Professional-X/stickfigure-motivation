@@ -137,11 +137,10 @@ def run():
     thumb_dir = os.path.join(work, "thumbnails")
     thumb_variants = TH.render_variants(still_paths, topic["thumbnail_text"],
                                         thumb_dir, channel_handle)
-    # pick variant B (centered + red accent) as the upload thumbnail; A/C as alternates
+    # upload thumbnail = RANDOM pick across the 6 design variants (v2) so the
+    # channel shows visual variety run-to-run instead of always the same layout
     primary_thumb = os.path.join(work, "thumbnail.png")
-    chosen = thumb_variants[1] if len(thumb_variants) >= 2 else thumb_variants[0]
-    import shutil
-    shutil.copy(chosen, primary_thumb)
+    chosen = TH.pick_primary(thumb_variants, primary_thumb)
     print(f"[pipeline] primary thumbnail: {os.path.basename(chosen)}")
 
     # 7. Compose
