@@ -20,6 +20,7 @@ chunked fallback for any stubborn sentence.
 import os
 import re
 import shutil
+import tempfile
 import asyncio
 import subprocess
 import time
@@ -201,9 +202,77 @@ async def _synth_sentence_robust(sent: str, voice: str, rate: str, pitch: str,
 
 
 # ----- the timed scene engine ------------------------------------------------
-async def _synth_scene_timed_async(text: str, out_path: str) -> list[dict]:
-    sentences = _split_sentences(text)
-    voice = config.TTS_VOICE
+# Resilience: Edge-TTS is a free Microsoft service that occasionally has
+# multi-minute outages (e.g. the Nov 28 run: every synth returned
+# NoAudioReceived for the whole ~12-min window). The per-sentence retry +
+# chunked fallback below can't survive a full-service outage. So we ALSO:
+#   1. PREFLIGHT: at the start of the run, synth a one-word test clip with
+#      each candidate voice and pick the first that responds. If the primary
+#      voice is down, we switch to a fallback for the whole run in seconds
+#      (instead of burning ~12 min of retries on a dead voice).
+#   2. VOICE FALLBACK: if a scene fails with the chosen voice (after all
+#      per-sentence retries), retry the whole scene with the next voice.
+# Different voices route to different Microsoft backend endpoints, so a
+# voice-specific outage is survived. The primary + fallbacks come from
+# config.TTS_VOICE + config.TTS_VOICE_FALLBACKS.
+
+_active_voice_cache: str | None = None
+
+
+async def _healthy_voice(voices: list[str], timeout_per: float = 8.0):
+    """Preflight: return the first voice that can synth a one-word test clip.
+    Returns None if every voice times out / errors (in which case the
+    per-scene robust retry handles it)."""
+    test = "go."
+    for voice in voices:
+        p = os.path.join(tempfile.gettempdir(), f"_tts_pf_{voice}.mp3")
+        try:
+            communicate = edge_tts.Communicate(text=test, voice=voice,
+                                               rate="+0%", pitch="+0Hz")
+            await asyncio.wait_for(communicate.save(p), timeout=timeout_per)
+            if os.path.exists(p) and os.path.getsize(p) > 100:
+                os.remove(p)
+                return voice
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return None
+
+
+async def _get_active_voice(voices: list[str]) -> str:
+    """Return the first healthy voice (preflight, cached for the process).
+    If the primary voice is down, this switches to a fallback for the whole
+    run in seconds instead of burning ~12 min of retries on a dead voice."""
+    global _active_voice_cache
+    if _active_voice_cache is None:
+        primary = voices[0]
+        _active_voice_cache = await _healthy_voice(voices)
+        if _active_voice_cache is None:
+            # all voices failed preflight (e.g. brief network blip) — let the
+            # per-scene robust retry handle it; start with the primary.
+            _active_voice_cache = primary
+            print(f"  [tts] preflight: no voice responded within timeout; "
+                  f"will retry per-scene with '{primary}'.")
+        elif _active_voice_cache != primary:
+            print(f"  [tts] preflight: primary voice '{primary}' unavailable -> "
+                  f"using '{_active_voice_cache}' for this run.")
+        else:
+            print(f"  [tts] preflight: primary voice '{primary}' OK.")
+    return _active_voice_cache
+
+
+async def _synth_scene_with_voice(sentences: list[str], out_path: str,
+                                  voice: str) -> list[dict]:
+    """Synth one scene's sentences with a SINGLE voice: the existing robust
+    per-sentence retry (4 attempts + backoff) -> chunked fallback -> default-
+    rate fallback. Raises RuntimeError only if THIS voice fails on some
+    sentence after every retry, so the caller can retry the scene with a
+    different voice."""
     tmp_dir = out_path + "_parts"
     os.makedirs(tmp_dir, exist_ok=True)
 
@@ -222,7 +291,7 @@ async def _synth_scene_timed_async(text: str, out_path: str) -> list[dict]:
             print(f"  [tts] s{i} prosody failed; default-rate fallback")
             ok = await _synth_sentence_robust(sent, voice, "-8%", "+0Hz", sp)
         if not ok:
-            raise RuntimeError(f"TTS failed on sentence {i}: {sent[:80]}")
+            raise RuntimeError(f"voice '{voice}' failed on sentence {i}: {sent[:80]}")
 
         sdur, sr, ch = _probe_audio(sp)
         if i == 0:
@@ -258,16 +327,10 @@ async def _synth_scene_timed_async(text: str, out_path: str) -> list[dict]:
     except OSError:
         pass
 
-    # --- 1.4x tempo speedup (config.NARRATION_SPEED) -----------------------
-    # The user A/B-listened and found 1.4x "sounds real and good" (same effect
-    # as YouTube's 1.4x playback). We time-stretch the ASSEMBLED scene audio
-    # here — BEFORE the caller measures scene["duration"] and BEFORE Whisper
-    # transcribes the full narration — so every downstream timing (visual cut
-    # points, ASS subtitle cues, music ducking, total video length) is computed
-    # against the faster audio and stays perfectly in sync. atempo is a WSOLA
-    # time-stretch: it changes speed WITHOUT changing pitch, so the voice stays
-    # natural (no chipmunk). Done per-scene (not on the final mix) so the
-    # per-sentence cut timings compose uses are scaled to match.
+    # --- tempo speedup (config.NARRATION_SPEED) ---------------------------
+    # atempo is a WSOLA time-stretch: changes speed WITHOUT changing pitch, so
+    # the voice stays natural. Done per-scene so the per-sentence cut timings
+    # compose uses stay scaled to match.
     speed = float(getattr(config, "NARRATION_SPEED", 1.0) or 1.0)
     if speed != 1.0:
         fast = out_path + ".fast.mp3"
@@ -289,9 +352,46 @@ async def _synth_scene_timed_async(text: str, out_path: str) -> list[dict]:
     npunch = sum(1 for t in timings if t["cls"] == "punch")
     nrefl = sum(1 for t in timings if t["cls"] == "reflective")
     print(f"  [tts] scene: {len(sentences)} sentences, {t_cursor:.1f}s "
-          f"({npunch} punch, {len(sentences)-npunch-nrefl} normal, {nrefl} reflective)"
+          f"({npunch} punch, {len(sentences)-npunch-nrefl} normal, {nrefl} reflective) "
+          f"[voice={voice}]"
           + (f" @ {speed}x" if speed != 1.0 else ""))
     return timings
+
+
+async def _synth_scene_timed_async(text: str, out_path: str) -> list[dict]:
+    """Synth a scene with VOICE FALLBACK: preflight-select a healthy primary
+    voice, then if the scene fails with it, retry with each fallback voice.
+    Survives transient Edge-TTS outages that take down one voice (or the whole
+    service briefly) for the run window."""
+    global _active_voice_cache
+    sentences = _split_sentences(text)
+    voices = [config.TTS_VOICE] + list(getattr(config, "TTS_VOICE_FALLBACKS", []))
+    primary = await _get_active_voice(voices)
+    ordered = [primary] + [v for v in voices if v != primary]
+
+    last_err = None
+    for vi, voice in enumerate(ordered):
+        try:
+            return await _synth_scene_with_voice(sentences, out_path, voice)
+        except RuntimeError as e:
+            last_err = e
+            tag = "primary" if vi == 0 else f"fallback #{vi}"
+            print(f"  [tts] scene failed with {tag} voice '{voice}' ({e}); "
+                  f"trying next voice...")
+            # clean partials before retrying with the next voice
+            shutil.rmtree(out_path + "_parts", ignore_errors=True)
+            for p in (out_path, out_path + ".fast.mp3", out_path + ".list.txt"):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            # reset preflight cache so the next scene re-probes (the primary
+            # voice may have come back online)
+            _active_voice_cache = None
+            continue
+    raise RuntimeError(
+        f"TTS failed for all {len(ordered)} voices on this scene: {last_err}")
 
 
 def synth_scene_timed(text: str, out_path: str) -> list[dict]:
