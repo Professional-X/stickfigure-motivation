@@ -82,6 +82,15 @@ IMAGE_SEED = 42  # fixed base seed for visual consistency across scenes
 # TTS — Edge-TTS (free, no API key)
 # ============================================================
 TTS_VOICE = "en-US-AndrewMultilingualNeural"  # warm, natural, softer male (was en-US-GuyNeural — too hard/robotic for the "softer + human" brief)
+# Fallback voices tried in order if the primary voice is down (Edge-TTS is a
+# free Microsoft service with occasional multi-minute outages — see tts.py
+# preflight + scene-level voice fallback). Different voices route to different
+# Microsoft backend endpoints, so a voice-specific outage is survived.
+TTS_VOICE_FALLBACKS = [
+    "en-US-ChristopherNeural",   # stable, warm male — first fallback
+    "en-US-GuyNeural",           # prior primary; different backend
+    "en-US-AriaNeural",          # stable female
+]
 TTS_RATE = "-8%"  # slightly slower for gravitas
 
 # Narration playback speed. 1.0 = as-synthesized; 1.4 = the "sounds real and
